@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+
+# ripples in your terminal, using a cellular automaton
+#
+# The rule is a Greenberg-Hastings excitable medium. Every cell is either
+#   resting    - becomes excited if a neighbour is excited
+#   excited    - starts recovering on the next generation
+#   recovering - returns to resting after a few generations
+# A single excited cell therefore grows into an expanding ring, and because a
+# front can't enter recovering cells, two fronts that meet annihilate.
+#
+# Only excited and recovering cells are stored, so a generation costs time
+# proportional to the length of the fronts rather than the size of the screen.
+
+# ------ settings ------
+spawnEvery=16	# generations between ripples
+generationSeconds=0.06
+trailLength=4	# generations it takes for a cell to age
+
+# ------ terminal escape codes ------
+ESC=$'\e'
+ALT_SCREEN_ON="${ESC}[?1049h"
+ALT_SCREEN_OFF="${ESC}[?1049l"
+CURSOR_HIDE="${ESC}[?25l"
+CURSOR_SHOW="${ESC}[?25h"
+LINE_WRAP_OFF="${ESC}[?7l"
+LINE_WRAP_ON="${ESC}[?7h"
+CLEAR_SCREEN="${ESC}[2J"
+STYLE_RESET="${ESC}[0m"
+
+# Pre-made styles for cell ages,
+# missing the color number
+BOLD_COLOR="${ESC}[0;1;38;5;"
+NORMAL_COLOR="${ESC}[0;38;5;"
+DIM_COLOR="${ESC}[0;2;38;5;"
+
+# ------ appearance ------
+# Each index is a cell's age in generations
+
+# Fading effect for cell ages
+stylesByCellAge=(
+	"$BOLD_COLOR"
+	"$NORMAL_COLOR"
+	"$NORMAL_COLOR"
+	"$DIM_COLOR"
+)
+
+# Glyphs representation of a cell
+glyphsByLifeStage=(
+	'@Oo.'	# young
+	'Oo..'	# middle-aged
+	'o...'	# old
+)
+
+# ripples pick one of these at random
+palette=(196 208 226 46 51 33 93 201)
+
+# Placeholder for the glyph in a saved drawing,
+# which gets repainted as it ages
+GLYPH_SLOT='_'
+
+# ------ terminal setup ------
+setUpTerminal() {
+	stdinIsTerminal=0
+	if [[ -t 0 ]]; then
+		stdinIsTerminal=1
+
+		savedTerminalSettings="$(stty -g)"
+		stty -echo -icanon	# swallow input
+	fi
+
+	trap restoreTerminal EXIT
+	trap 'exit 0' INT TERM HUP
+
+	printf '%s' "$ALT_SCREEN_ON$CURSOR_HIDE$LINE_WRAP_OFF"
+}
+
+restoreTerminal() {
+	printf '%s' "$STYLE_RESET$LINE_WRAP_ON$CURSOR_SHOW$ALT_SCREEN_OFF"
+	if ((stdinIsTerminal)); then
+		stty "$savedTerminalSettings"
+	fi
+}
+
+# ------ automaton state ------
+declare -A busyCells	# "layer:cell" for every excited or recovering cell
+declare -A neighboursOf	# cell -> its neighbours, filled in as cells are needed
+declare -A frontCells	# "ripple:generation" -> the cells of that front
+declare -A frontDrawing	# "ripple:generation" -> escape codes that draw that front
+
+# Size everything to the terminal
+resetSimulation() {
+	columns="$(tput cols)"
+	rows="$(tput lines)"
+
+	busyCells=()
+	neighboursOf=()
+	frontCells=()
+	frontDrawing=()
+
+	activeRipples=()
+	nextRippleId=0
+	generation=0
+
+	# Details of each active ripple, by ripple id
+	rippleLayer=()
+	rippleBirth=()	# the generation it spawned in
+	rippleLifespan=()	# generations its front keeps growing, so also its radius in rows
+	rippleColor=()
+
+	printf '%s' "$STYLE_RESET$CLEAR_SCREEN"
+}
+
+# ------ automaton rules ------
+# Fill in neighboursOf for one cell. Columns reach twice as far as rows because
+# terminal cells are about twice as tall as they are wide
+computeNeighbours() {
+	local cell="$1" list=''
+	local column=$((cell % columns)) row=$((cell / columns))
+	local rowOffset columnOffset neighbourRow neighbourColumn
+
+	for rowOffset in -1 0 1; do
+		for columnOffset in -2 -1 0 1 2; do
+			if ((rowOffset == 0 && columnOffset == 0)); then continue; fi
+
+			neighbourRow=$((row + rowOffset))
+			neighbourColumn=$((column + columnOffset))
+
+			if ((neighbourRow < 0 || neighbourRow >= rows)); then continue; fi
+			if ((neighbourColumn < 0 || neighbourColumn >= columns)); then continue; fi
+
+			list+=" $((neighbourRow * columns + neighbourColumn))"
+		done
+	done
+
+	neighboursOf[$cell]="$list"
+}
+
+# Save a ripple's new front. Its drawing is built only once here, because it
+# gets painted again every generation until the cells return to resting
+recordFront() {
+	local id="$1" cells="$2" cell drawing=''
+
+	for cell in $cells; do
+		drawing+="${ESC}[$((cell / columns + 1));$((cell % columns + 1))H$GLYPH_SLOT"
+	done
+
+	frontCells[$id:$generation]="$cells"
+	frontDrawing[$id:$generation]="$drawing"
+}
+
+# Excite every resting neighbour of a ripple's last front that the wave has
+# had time to reach
+growRipple() {
+	local id="$1"
+	local layer="${rippleLayer[id]}"
+	local previousFront="${frontCells[$id:$((generation - 1))]}"
+	local newFront='' cell neighbour
+
+	for cell in $previousFront; do
+		if [[ ! -v neighboursOf[$cell] ]]; then
+			computeNeighbours "$cell"
+		fi
+
+		for neighbour in ${neighboursOf[$cell]}; do
+			if [[ -n "${busyCells[$layer:$neighbour]}" ]]; then continue; fi
+
+			busyCells[$layer:$neighbour]=1
+			newFront+=" $neighbour"
+		done
+	done
+
+	if [[ -n "$newFront" ]]; then
+		recordFront "$id" "$newFront"
+	fi
+}
+
+# Return the cells of each ripple's oldest front to resting, and erase them
+recoverOldestFronts() {
+	local id key cell layer
+
+	for id in "${activeRipples[@]}"; do
+		key="$id:$((generation - trailLength))"
+		if [[ -z "${frontCells[$key]}" ]]; then continue; fi
+
+		layer="${rippleLayer[id]}"
+		for cell in ${frontCells[$key]}; do
+			unset "busyCells[$layer:$cell]"
+		done
+
+		frame+="${frontDrawing[$key]//$GLYPH_SLOT/ }"
+		unset "frontCells[$key]" "frontDrawing[$key]"
+	done
+}
+
+forgetRipple() {
+	local id="$1"
+	unset "rippleLayer[id]" "rippleBirth[id]" "rippleLifespan[id]"
+	unset "rippleColor[id]"
+}
+
+advanceGeneration() {
+	local id age stillActive=()
+
+	((generation++))
+	recoverOldestFronts
+
+	for id in "${activeRipples[@]}"; do
+		age=$((generation - rippleBirth[id]))
+
+		if ((age > rippleLifespan[id] + trailLength)); then
+			forgetRipple "$id"	# it has stopped growing and its trail has faded
+			continue
+		fi
+
+		stillActive+=("$id")
+
+		if ((age <= rippleLifespan[id])); then
+			growRipple "$id"
+		fi
+	done
+
+	activeRipples=("${stillActive[@]}")
+}
+
+# ------ spawning ------
+# Set randomNumber to a random number from 0 to $1 - 1. RANDOM only goes up to
+# 32767, which is too small for microseconds or a big terminal's cell numbers
+randomBelow() {
+	local big=$((RANDOM * 32768 + RANDOM))
+	randomNumber=$((big % $1))
+}
+
+# Set restingCell to a random resting cell on layer $1. Fails if the first few
+# tries are all busy
+pickRestingCell() {
+	local layer="$1"
+	for _ in 1 2 3 4 5; do
+		randomBelow $((columns * rows))
+		restingCell=$randomNumber
+		if [[ -z "${busyCells[$layer:$restingCell]}" ]]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+spawnRipple() {
+	local id=$nextRippleId
+	local layer=$id
+
+	if ! pickRestingCell "$layer"; then return; fi	# the screen is busy; skip this one
+	local origin=$restingCell
+
+	((nextRippleId++))
+	activeRipples+=("$id")
+	busyCells[$layer:$origin]=1
+
+	rippleLayer[id]=$layer
+	rippleBirth[id]=$generation
+
+	# Somewhere between a third of the screen's height and all of it
+	local shortest=$((rows / 3))
+	local lifespan=$((shortest + RANDOM % (rows - shortest + 1)))
+	if ((lifespan < 8)); then lifespan=8; fi
+	rippleLifespan[id]=$lifespan
+
+	rippleColor[id]=${palette[RANDOM % ${#palette[@]}]}
+
+	recordFront "$id" "$origin"
+}
+
+spawnDueRipples() {
+	if ((generation % spawnEvery == 1)); then spawnRipple; fi
+}
+
+# ------ drawing ------
+# Add every live cell to the frame, oldest first so
+# that the freshest wins wherever ripples overlap
+paintFrame() {
+	local cellAge id drawing lifeStage glyph
+
+	for ((cellAge = trailLength - 1; cellAge >= 0; cellAge--)); do
+		for id in "${activeRipples[@]}"; do
+			drawing="${frontDrawing[$id:$((generation - cellAge))]}"
+			if [[ -z "$drawing" ]]; then continue; fi
+
+			lifeStage=$(((generation - rippleBirth[id]) * 3 / (rippleLifespan[id] + 1)))
+			if ((lifeStage > 2)); then lifeStage=2; fi	# it's past its lifespan, fading out
+
+			glyph="${glyphsByLifeStage[lifeStage]:cellAge:1}"
+			frame+="${stylesByCellAge[cellAge]}${rippleColor[id]}m${drawing//$GLYPH_SLOT/$glyph}"
+		done
+	done
+}
+
+# ------ main ------
+main() {
+	setUpTerminal
+	resetSimulation
+
+	while true; do
+		frame=''
+		advanceGeneration
+		spawnDueRipples
+		paintFrame
+		printf '%s' "$frame"
+
+		sleep "$generationSeconds"
+	done
+}
+
+main
