@@ -8,6 +8,9 @@
 #   recovering - returns to resting after a few generations
 # A single excited cell therefore grows into an expanding ring, and because a
 # front can't enter recovering cells, two fronts that meet annihilate.
+# On its own that rule grows polygons, so each excited cell also carries its
+# ripple's origin, and a resting neighbour only fires once a wave moving at
+# constant speed could have reached it. That keeps the rings round.
 #
 # Only excited and recovering cells are stored, so a generation costs time
 # proportional to the length of the fronts rather than the size of the screen.
@@ -106,6 +109,8 @@ resetSimulation() {
 	rippleLayer=()
 	rippleBirth=()	# the generation it spawned in
 	rippleLifespan=()	# generations its front keeps growing, so also its radius in rows
+	rippleOriginColumn=()
+	rippleOriginRow=()
 	rippleColor=()
 
 	printf '%s' "$STYLE_RESET$CLEAR_SCREEN"
@@ -154,8 +159,14 @@ recordFront() {
 growRipple() {
 	local id="$1"
 	local layer="${rippleLayer[id]}"
+	local originColumn="${rippleOriginColumn[id]}" originRow="${rippleOriginRow[id]}"
 	local previousFront="${frontCells[$id:$((generation - 1))]}"
-	local newFront='' cell neighbour
+	local newFront='' cell neighbour columnDistance rowDistance
+
+	# The wave moves one row per generation. Distances are measured in columns,
+	# where a row counts as two, and squared so that bash needs no square root
+	local radius=$((2 * (generation - rippleBirth[id])))
+	local radiusSquared=$((radius * radius))
 
 	for cell in $previousFront; do
 		if [[ ! -v neighboursOf[$cell] ]]; then
@@ -164,6 +175,15 @@ growRipple() {
 
 		for neighbour in ${neighboursOf[$cell]}; do
 			if [[ -n "${busyCells[$layer:$neighbour]}" ]]; then continue; fi
+
+			# One expression, because this is the hottest line in the program
+			if ((
+				columnDistance = neighbour % columns - originColumn,
+				rowDistance = 2 * (neighbour / columns - originRow),
+				columnDistance * columnDistance + rowDistance * rowDistance > radiusSquared
+			)); then
+				continue
+			fi
 
 			busyCells[$layer:$neighbour]=1
 			newFront+=" $neighbour"
@@ -196,7 +216,7 @@ recoverOldestFronts() {
 forgetRipple() {
 	local id="$1"
 	unset "rippleLayer[id]" "rippleBirth[id]" "rippleLifespan[id]"
-	unset "rippleColor[id]"
+	unset "rippleOriginColumn[id]" "rippleOriginRow[id]" "rippleColor[id]"
 }
 
 advanceGeneration() {
@@ -258,6 +278,8 @@ spawnRipple() {
 
 	rippleLayer[id]=$layer
 	rippleBirth[id]=$generation
+	rippleOriginColumn[id]=$((origin % columns))
+	rippleOriginRow[id]=$((origin / columns))
 
 	# Somewhere between a third of the screen's height and all of it
 	local shortest=$((rows / 3))
