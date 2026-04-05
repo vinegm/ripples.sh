@@ -16,8 +16,11 @@
 # proportional to the length of the fronts rather than the size of the screen.
 
 # ------ settings ------
-spawnEvery=16	# generations between ripples
-generationSeconds=0.06
+interval=1	# seconds between ripples
+ripplesCancel=0 # if ripples should cancel each other
+singleColor=''	# empty for a random color per ripple
+
+generationUsec=60000 # microseconds per generation (60 fps)
 trailLength=4	# generations it takes for a cell to age
 
 # ------ terminal escape codes ------
@@ -58,6 +61,102 @@ glyphsByLifeStage=(
 # Placeholder for the glyph in a saved drawing,
 # which gets repainted as it ages
 GLYPH_SLOT='_'
+
+# ------ command line ------
+usage() {
+	cat <<-'HELP'
+	Usage: ripples.sh [OPTIONS]
+
+	Ripples in your terminal, grown by a cellular automaton.
+	Press q or Ctrl-C to quit.
+
+	Options:
+	  -i, --interval SECONDS  average time between new ripples; may be
+	                          fractional (default: 1)
+	  -c, --cancel            ripples cancel each other out where they meet
+	                          (default: they pass through each other)
+	  -C, --color COLOR       draw every ripple in one color instead of random
+	                          ones. COLOR is a 256-color number (0-255) or one
+	                          of: red, orange, yellow, green, cyan, blue,
+	                          purple, magenta, pink, white
+	  -h, --help              show this help
+	HELP
+}
+
+die() {
+	printf 'Error: %s\n' "$1" >&2
+	exit 1
+}
+
+parseOptions() {
+	while (($#)); do
+		case "$1" in
+			-h|--help) usage; exit 0 ;;
+
+			-c|--cancel) ripplesCancel=1 ;;
+
+			-i|--interval)
+				(($# >= 2)) || die "$1 requires a value"
+				interval="$2"
+				shift
+				;;
+
+			--interval=*) interval="${1#*=}" ;;
+
+			-C|--color)
+				(($# >= 2)) || die "$1 requires a value"
+				singleColor="$2"
+				shift
+				;;
+
+			--color=*) singleColor="${1#*=}" ;;
+
+			*) die "unknown option: $1 (see --help)" ;;
+		esac
+		shift
+	done
+}
+
+# so turn "1.5" into intervalUsec=1.500.000
+parseInterval() {
+	if [[ ! "$interval" =~ ^([0-9]{0,9})(\.([0-9]*))?$ ]]; then
+		die "--interval ($interval) must be a positive number of seconds"
+	fi
+
+	local wholeSeconds="${BASH_REMATCH[1]}"
+	local fractionDigits="${BASH_REMATCH[3]}000000"
+	local microseconds="${fractionDigits:0:6}"
+
+	# 10# stops numbers with leading zeros from being read as octal
+	intervalUsec=$((10#0$wholeSeconds * 1000000 + 10#$microseconds))
+
+	if ((intervalUsec == 0)); then
+		die "--interval ($interval) must be greater than 0"
+	fi
+}
+
+# Turn singleColor into a 256-color number
+parseColor() {
+	case "$singleColor" in
+		'') ;; # no color specified, use random ones
+		red) singleColor=196 ;;
+		orange) singleColor=208 ;;
+		yellow) singleColor=226 ;;
+		green) singleColor=46 ;;
+		cyan) singleColor=51 ;;
+		blue) singleColor=33 ;;
+		purple) singleColor=93 ;;
+		magenta) singleColor=201 ;;
+		pink) singleColor=212 ;;
+		white) singleColor=231 ;;
+		*)
+			if [[ ! "$singleColor" =~ ^[0-9]{1,3}$ ]] || ((10#$singleColor > 255)); then
+				die "--color ($singleColor) must be 0-255 or a color name (see --help)"
+			fi
+			singleColor=$((10#$singleColor))
+			;;
+	esac
+}
 
 # ------ random colors ------
 # Is this red, green, blue mix (each 0-5) bright and far from gray?
@@ -293,6 +392,7 @@ pickRestingCell() {
 spawnRipple() {
 	local id=$nextRippleId
 	local layer=$id
+	if ((ripplesCancel)); then layer=0; fi
 
 	if ! pickRestingCell "$layer"; then return; fi	# the screen is busy; skip this one
 	local origin=$restingCell
@@ -312,13 +412,27 @@ spawnRipple() {
 	if ((lifespan < 8)); then lifespan=8; fi
 	rippleLifespan[id]=$lifespan
 
-	rippleColor[id]=${palette[RANDOM % ${#palette[@]}]}
+	if [[ -n "$singleColor" ]]; then
+		rippleColor[id]=$singleColor
+	else
+		rippleColor[id]=${palette[RANDOM % ${#palette[@]}]}
+	fi
 
 	recordFront "$id" "$origin"
 }
 
 spawnDueRipples() {
-	if ((generation % spawnEvery == 1)); then spawnRipple; fi
+	local gap
+
+	updateClock
+	while ((now >= nextSpawnAt)); do
+		spawnRipple
+
+		# A random gap of 50-150% of the interval, which averages out to it
+		randomBelow $((intervalUsec + 1))
+		gap=$((intervalUsec / 2 + randomNumber))
+		((nextSpawnAt += gap))
+	done
 }
 
 # ------ drawing ------
@@ -341,11 +455,64 @@ paintFrame() {
 	done
 }
 
+# ------ timing ------
+# Set now to the current time in microseconds
+updateClock() {
+	now="${EPOCHREALTIME/./}"
+}
+
+# Wait until a time in microseconds, while
+# handling keypresses keypresses
+waitUntil() {
+	local deadline="$1" remaining seconds key
+
+	while true; do
+		updateClock
+		remaining=$((deadline - now))
+		if ((remaining < 1000)); then remaining=1000; fi
+		printf -v seconds '%d.%06d' $((remaining / 1000000)) $((remaining % 1000000))
+
+		if ((stdinIsTerminal)); then
+			# Quit if q is pressed
+			if read -rsn1 -t "$seconds" key && [[ "$key" == [qQ] ]]; then
+				exit 0
+			fi
+		else
+			sleep "$seconds"
+		fi
+
+		updateClock
+		if ((now >= deadline)); then return; fi
+	done
+}
+
+waitForNextGeneration() {
+	((nextGenerationAt += generationUsec))
+
+	# if we lagged behind, wait
+	# for the next generation
+	updateClock
+	if ((nextGenerationAt < now)); then
+		nextGenerationAt=$now
+	fi
+
+	waitUntil "$nextGenerationAt"
+}
+
 # ------ main ------
 main() {
+	parseOptions "$@"
+	parseInterval
+	parseColor
+
 	buildPalette
 	setUpTerminal
 	resetSimulation
+
+	updateClock
+	# start with a ripple rather than an empty screen
+	nextGenerationAt=$now
+	nextSpawnAt=$now
 
 	while true; do
 		frame=''
@@ -354,8 +521,8 @@ main() {
 		paintFrame
 		printf '%s' "$frame"
 
-		sleep "$generationSeconds"
+		waitForNextGeneration
 	done
 }
 
-main
+main "$@"
