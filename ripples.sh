@@ -15,6 +15,10 @@
 # Only excited and recovering cells are stored, so a generation costs time
 # proportional to the length of the fronts rather than the size of the screen.
 
+# EPOCHREALTIME and read -t use
+# the locale's decimal separator
+LC_ALL=C
+
 # ------ settings ------
 interval=1	# seconds between ripples
 ripplesCancel=0 # if ripples should cancel each other
