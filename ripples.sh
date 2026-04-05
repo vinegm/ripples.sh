@@ -55,12 +55,37 @@ glyphsByLifeStage=(
 	'o...'	# old
 )
 
-# ripples pick one of these at random
-palette=(196 208 226 46 51 33 93 201)
-
 # Placeholder for the glyph in a saved drawing,
 # which gets repainted as it ages
 GLYPH_SLOT='_'
+
+# ------ random colors ------
+# Is this red, green, blue mix (each 0-5) bright and far from gray?
+isVivid() {
+	local brightest=$1 dimmest=$1 channel
+	for channel in "$@"; do
+		if ((channel > brightest)); then brightest=$channel; fi
+		if ((channel < dimmest)); then dimmest=$channel; fi
+	done
+
+	((brightest >= 4 && brightest - dimmest >= 3))
+}
+
+# Colors 16-231 of the 256-color palette are a 6x6x6 cube of red, green and blue
+buildPalette() {
+	local red green blue
+
+	palette=()
+	for red in 0 1 2 3 4 5; do
+		for green in 0 1 2 3 4 5; do
+			for blue in 0 1 2 3 4 5; do
+				if isVivid "$red" "$green" "$blue"; then
+					palette+=($((16 + 36 * red + 6 * green + blue)))
+				fi
+			done
+		done
+	done
+}
 
 # ------ terminal setup ------
 setUpTerminal() {
@@ -318,6 +343,7 @@ paintFrame() {
 
 # ------ main ------
 main() {
+	buildPalette
 	setUpTerminal
 	resetSimulation
 
