@@ -31,6 +31,7 @@ singleColor=''	# empty for a random color per ripple
 
 generationUsec=60000 # microseconds per generation (60 fps)
 trailLength=4	# generations it takes for a cell to age
+maxRipples=32
 
 # ------ terminal escape codes ------
 ESC=$'\e'
@@ -407,6 +408,8 @@ pickRestingCell() {
 }
 
 spawnRipple() {
+	if ((${#activeRipples[@]} >= maxRipples)); then return; fi
+
 	local id=$nextRippleId
 	local layer=$id
 	if ((ripplesCancel)); then layer=0; fi
@@ -449,6 +452,11 @@ spawnDueRipples() {
 		randomBelow $((intervalUsec + 1))
 		gap=$((intervalUsec / 2 + randomNumber))
 		((nextSpawnAt += gap))
+
+		# After a stall, don't release a burst of overdue ripples
+		if ((nextSpawnAt < now)); then
+			nextSpawnAt=$((now + gap))
+		fi
 	done
 }
 
