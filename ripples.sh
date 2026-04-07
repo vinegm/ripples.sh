@@ -15,6 +15,11 @@
 # Only excited and recovering cells are stored, so a generation costs time
 # proportional to the length of the fronts rather than the size of the screen.
 
+if ((BASH_VERSINFO[0] < 5)); then
+	printf 'Error: ripples.sh requires Bash 5.0 or higher. You have %s.\n' "$BASH_VERSION" >&2
+	exit 2
+fi
+
 # EPOCHREALTIME and read -t use
 # the locale's decimal separator
 LC_ALL=C
@@ -37,6 +42,11 @@ LINE_WRAP_OFF="${ESC}[?7l"
 LINE_WRAP_ON="${ESC}[?7h"
 CLEAR_SCREEN="${ESC}[2J"
 STYLE_RESET="${ESC}[0m"
+
+# terminals that support these
+# draw a whole frame at once
+SYNC_UPDATE_START="${ESC}[?2026h"
+SYNC_UPDATE_END="${ESC}[?2026l"
 
 # Pre-made styles for cell ages,
 # missing the color number
@@ -203,6 +213,9 @@ setUpTerminal() {
 	trap restoreTerminal EXIT
 	trap 'exit 0' INT TERM HUP
 
+	terminalResized=1	# Force resetSimulation() on the first generation 
+	trap 'terminalResized=1' WINCH
+
 	printf '%s' "$ALT_SCREEN_ON$CURSOR_HIDE$LINE_WRAP_OFF"
 }
 
@@ -219,7 +232,7 @@ declare -A neighboursOf	# cell -> its neighbours, filled in as cells are needed
 declare -A frontCells	# "ripple:generation" -> the cells of that front
 declare -A frontDrawing	# "ripple:generation" -> escape codes that draw that front
 
-# Size everything to the terminal
+# Called whenever the terminal is resized
 resetSimulation() {
 	columns="$(tput cols)"
 	rows="$(tput lines)"
@@ -509,9 +522,12 @@ main() {
 	parseInterval
 	parseColor
 
+	if [[ ! -t 1 ]]; then
+		die "stdout must be a terminal"
+	fi
+
 	buildPalette
 	setUpTerminal
-	resetSimulation
 
 	updateClock
 	# start with a ripple rather than an empty screen
@@ -519,11 +535,16 @@ main() {
 	nextSpawnAt=$now
 
 	while true; do
+		if ((terminalResized)); then
+			terminalResized=0
+			resetSimulation
+		fi
+
 		frame=''
 		advanceGeneration
 		spawnDueRipples
 		paintFrame
-		printf '%s' "$frame"
+		printf '%s' "$SYNC_UPDATE_START$frame$SYNC_UPDATE_END"
 
 		waitForNextGeneration
 	done
