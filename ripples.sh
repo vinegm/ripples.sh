@@ -303,12 +303,17 @@ growRipple() {
 	local layer="${rippleLayer[id]}"
 	local originColumn="${rippleOriginColumn[id]}" originRow="${rippleOriginRow[id]}"
 	local previousFront="${frontCells[$id:$((generation - 1))]}"
-	local newFront='' cell neighbour columnDistance rowDistance
+	local newFront='' cell neighbour columnDistance rowDistance distanceSquared
 
 	# The wave moves one row per generation. Distances are measured in columns,
 	# where a row counts as two, and squared so that bash needs no square root
 	local radius=$((2 * (generation - rippleBirth[id])))
 	local radiusSquared=$((radius * radius))
+
+	# Cells well inside the ring were already passed. Without this, a front
+	# broken by another ripple curls into its own recovered interior: a spiral
+	local innerSquared=-1
+	if ((radius > 4)); then innerSquared=$(((radius - 4) * (radius - 4))); fi
 
 	for cell in $previousFront; do
 		if [[ ! -v neighboursOf[$cell] ]]; then
@@ -322,7 +327,8 @@ growRipple() {
 			if ((
 				columnDistance = neighbour % columns - originColumn,
 				rowDistance = 2 * (neighbour / columns - originRow),
-				columnDistance * columnDistance + rowDistance * rowDistance > radiusSquared
+				distanceSquared = columnDistance * columnDistance + rowDistance * rowDistance,
+				distanceSquared > radiusSquared || distanceSquared <= innerSquared
 			)); then
 				continue
 			fi
