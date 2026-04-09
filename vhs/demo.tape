@@ -25,3 +25,11 @@ Enter
 Sleep 7s
 Type "q"
 Sleep 1s
+
+# Many ripple colors and mixing
+Type "./ripples.sh --mix --interval 0.5"
+Sleep 300ms
+Enter
+Sleep 7s
+Type "q"
+Sleep 1s

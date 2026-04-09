@@ -27,6 +27,7 @@ LC_ALL=C
 # ------ settings ------
 interval=1	# seconds between ripples
 ripplesCancel=0 # if ripples should cancel each other
+mixRipples=0	# if cells where ripples touch take on both their colors added
 singleColor=''	# empty for a random color per ripple
 
 generationUsec=60000 # microseconds per generation (60 fps)
@@ -73,9 +74,11 @@ glyphsByLifeStage=(
 	'o...'	# old
 )
 
-# Placeholder for the glyph in a saved drawing,
-# which gets repainted as it ages
+# Placeholders in a saved drawing, which gets
+# repainted as it ages: the glyph, and the
+# style of a mixed cell that has its own color
 GLYPH_SLOT='_'
+STYLE_SLOT='~'
 
 # ------ command line ------
 usage() {
@@ -90,6 +93,9 @@ usage() {
 	                          fractional (default: 1)
 	  -c, --cancel            ripples cancel each other out where they meet
 	                          (default: they pass through each other)
+	  -m, --mix               where ripples touch, those cells take on both
+	                          colors added together, like light, until
+	                          they fade. Can't be used with --cancel
 	  -C, --color COLOR       draw every ripple in one color instead of random
 	                          ones. COLOR is a 256-color number (0-255) or one
 	                          of: red, orange, yellow, green, cyan, blue,
@@ -109,6 +115,8 @@ parseOptions() {
 			-h|--help) usage; exit 0 ;;
 
 			-c|--cancel) ripplesCancel=1 ;;
+
+			-m|--mix) mixRipples=1 ;;
 
 			-i|--interval)
 				(($# >= 2)) || die "$1 requires a value"
@@ -174,6 +182,15 @@ parseColor() {
 }
 
 # ------ random colors ------
+# Colors 16-231 of the 256-color palette are a 6x6x6 cube of red, green and
+# blue, each channel 0-5: color = 16 + 36 * red + 6 * green + blue
+CUBE_START=16
+CUBE_SIDE=6
+CUBE_SIZE=$((CUBE_SIDE * CUBE_SIDE * CUBE_SIDE))
+CHANNEL_MAX=$((CUBE_SIDE - 1))
+RED_STEP=$((CUBE_SIDE * CUBE_SIDE))
+GREEN_STEP=$CUBE_SIDE
+
 # Is this red, green, blue mix (each 0-5) bright and far from gray?
 isVivid() {
 	local brightest=$1 dimmest=$1 channel
@@ -185,7 +202,7 @@ isVivid() {
 	((brightest >= 4 && brightest - dimmest >= 3))
 }
 
-# Colors 16-231 of the 256-color palette are a 6x6x6 cube of red, green and blue
+# Every vivid color in the cube
 buildPalette() {
 	local red green blue
 
@@ -194,7 +211,7 @@ buildPalette() {
 		for green in 0 1 2 3 4 5; do
 			for blue in 0 1 2 3 4 5; do
 				if isVivid "$red" "$green" "$blue"; then
-					palette+=($((16 + 36 * red + 6 * green + blue)))
+					palette+=($((CUBE_START + red * RED_STEP + green * GREEN_STEP + blue)))
 				fi
 			done
 		done
@@ -231,6 +248,8 @@ restoreTerminal() {
 declare -A busyCells	# "layer:cell" for every excited or recovering cell
 declare -A neighboursOf	# cell -> its neighbours, filled in as cells are needed
 declare -A frontCells	# "ripple:generation" -> the cells of that front
+declare -A litBy	# cell -> the last ripple to excite it, only with --mix
+declare -A mixedColorOf	# "ripple:cell" -> its color, for cells that were mixed
 declare -A frontDrawing	# "ripple:generation" -> escape codes that draw that front
 
 # Called whenever the terminal is resized
@@ -242,6 +261,8 @@ resetSimulation() {
 	neighboursOf=()
 	frontCells=()
 	frontDrawing=()
+	litBy=()
+	mixedColorOf=()
 
 	activeRipples=()
 	nextRippleId=0
@@ -284,15 +305,24 @@ computeNeighbours() {
 }
 
 # Save a ripple's new front. Its drawing is built only once here, because it
-# gets painted again every generation until the cells return to resting
+# gets painted again every generation until the cells return to resting.
+# Mixed cells come last, each drawn in its own color from mixedColorOf
 recordFront() {
-	local id="$1" cells="$2" cell drawing=''
+	local id="$1" cells="$2" mixedCells="$3" cell drawing=''
 
 	for cell in $cells; do
 		drawing+="${ESC}[$((cell / columns + 1));$((cell % columns + 1))H$GLYPH_SLOT"
 	done
 
-	frontCells[$id:$generation]="$cells"
+	for cell in $mixedCells; do
+		drawing+="${ESC}[$((cell / columns + 1));$((cell % columns + 1))H$STYLE_SLOT${mixedColorOf[$id:$cell]}m$GLYPH_SLOT"
+	done
+
+	if ((mixRipples)); then
+		for cell in $cells $mixedCells; do litBy[$cell]=$id; done
+	fi
+
+	frontCells[$id:$generation]="$cells$mixedCells"
 	frontDrawing[$id:$generation]="$drawing"
 }
 
@@ -304,6 +334,7 @@ growRipple() {
 	local originColumn="${rippleOriginColumn[id]}" originRow="${rippleOriginRow[id]}"
 	local previousFront="${frontCells[$id:$((generation - 1))]}"
 	local newFront='' cell neighbour columnDistance rowDistance distanceSquared
+	local mixedFront='' otherRipple otherColor
 
 	# The wave moves one row per generation. Distances are measured in columns,
 	# where a row counts as two, and squared so that bash needs no square root
@@ -334,18 +365,30 @@ growRipple() {
 			fi
 
 			busyCells[$layer:$neighbour]=1
-			newFront+=" $neighbour"
+
+			# Without --mix nothing is ever lit, so every cell ends here
+			otherRipple="${litBy[$neighbour]}"
+			if [[ -z "$otherRipple" ]]; then
+				newFront+=" $neighbour"
+				continue
+			fi
+
+			# Another ripple is lighting this cell too, so it takes both colors
+			otherColor="${mixedColorOf[$otherRipple:$neighbour]:-${rippleColor[otherRipple]}}"
+			mixColors "${rippleColor[id]}" "$otherColor"
+			mixedColorOf[$id:$neighbour]=$mixedColor
+			mixedFront+=" $neighbour"
 		done
 	done
 
-	if [[ -n "$newFront" ]]; then
-		recordFront "$id" "$newFront"
+	if [[ -n "$newFront$mixedFront" ]]; then
+		recordFront "$id" "$newFront" "$mixedFront"
 	fi
 }
 
 # Return the cells of each ripple's oldest front to resting, and erase them
 recoverOldestFronts() {
-	local id key cell layer
+	local id key cell layer drawing
 
 	for id in "${activeRipples[@]}"; do
 		key="$id:$((generation - trailLength))"
@@ -356,8 +399,23 @@ recoverOldestFronts() {
 			unset "busyCells[$layer:$cell]"
 		done
 
-		frame+="${frontDrawing[$key]//$GLYPH_SLOT/ }"
+		forgetMixing "$id" "$key"
+
+		# Spaces need no color, but a mixed cell's style slot must still be filled
+		drawing="${frontDrawing[$key]//$STYLE_SLOT/$NORMAL_COLOR}"
+		frame+="${drawing//$GLYPH_SLOT/ }"
 		unset "frontCells[$key]" "frontDrawing[$key]"
+	done
+}
+
+# With --mix, stop tracking a recovered front's cells
+forgetMixing() {
+	local id="$1" key="$2" cell
+	if ((!mixRipples)); then return; fi
+
+	for cell in ${frontCells[$key]}; do
+		if [[ "${litBy[$cell]}" == "$id" ]]; then unset "litBy[$cell]"; fi
+		unset "mixedColorOf[$id:$cell]"
 	done
 }
 
@@ -470,7 +528,7 @@ spawnDueRipples() {
 # Add every live cell to the frame, oldest first so
 # that the freshest wins wherever ripples overlap
 paintFrame() {
-	local cellAge id drawing lifeStage glyph
+	local cellAge id drawing lifeStage glyph style
 
 	for ((cellAge = trailLength - 1; cellAge >= 0; cellAge--)); do
 		for id in "${activeRipples[@]}"; do
@@ -481,9 +539,33 @@ paintFrame() {
 			if ((lifeStage > 2)); then lifeStage=2; fi	# it's past its lifespan, fading out
 
 			glyph="${glyphsByLifeStage[lifeStage]:cellAge:1}"
-			frame+="${stylesByCellAge[cellAge]}${rippleColor[id]}m${drawing//$GLYPH_SLOT/$glyph}"
+			style="${stylesByCellAge[cellAge]}"
+			drawing="${drawing//$STYLE_SLOT/$style}"
+			frame+="$style${rippleColor[id]}m${drawing//$GLYPH_SLOT/$glyph}"
 		done
 	done
+}
+
+# Set mixedColor to two colors added together like light: their red, green
+# and blue channels summed, and capped at the brightest a channel goes
+mixColors() {
+	local first=$(($1 - CUBE_START)) second=$(($2 - CUBE_START))
+
+	# Colors outside the cube (0-15 and the grays) have no channels to add
+	if ((first < 0 || first >= CUBE_SIZE || second < 0 || second >= CUBE_SIZE)); then
+		mixedColor=$2
+		return
+	fi
+
+	local red=$((first / RED_STEP + second / RED_STEP))
+	local green=$((first / GREEN_STEP % CUBE_SIDE + second / GREEN_STEP % CUBE_SIDE))
+	local blue=$((first % CUBE_SIDE + second % CUBE_SIDE))
+
+	if ((red > CHANNEL_MAX)); then red=$CHANNEL_MAX; fi
+	if ((green > CHANNEL_MAX)); then green=$CHANNEL_MAX; fi
+	if ((blue > CHANNEL_MAX)); then blue=$CHANNEL_MAX; fi
+
+	mixedColor=$((CUBE_START + red * RED_STEP + green * GREEN_STEP + blue))
 }
 
 # ------ timing ------
@@ -535,6 +617,10 @@ main() {
 	parseOptions "$@"
 	parseInterval
 	parseColor
+
+	if ((mixRipples && ripplesCancel)); then
+		die "--mix needs ripples to pass through each other, so it can't go with --cancel"
+	fi
 
 	if [[ ! -t 1 ]]; then
 		die "stdout must be a terminal"

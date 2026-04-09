@@ -20,6 +20,7 @@ Options:
 
 - `-i, --interval SECONDS` : average time between new ripples, may be fractional (default: 1)
 - `-c, --cancel` : ripples cancel each other out where they meet (default: they pass through each other)
+- `-m, --mix` : where ripples overlap, those cells take on both colors added together, like light, until they fade. Can't be used with `--cancel`
 - `-C, --color COLOR` : draw every ripple in one color, a 256-color number (0-255) or one of `red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `purple`, `magenta`, `pink`, `white`
 - `-h, --help` : show the help
 
