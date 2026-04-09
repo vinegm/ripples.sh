@@ -31,3 +31,7 @@ Each cell is resting, excited or recovering ([Greenberg-Hastings](https://en.wik
 ## Demo
 
 `make demo` regenerates the demo gif with [vhs](https://github.com/charmbracelet/vhs).
+
+## License
+
+[MIT](LICENSE)
