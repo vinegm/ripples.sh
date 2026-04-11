@@ -251,6 +251,7 @@ declare -A frontCells	# "ripple:generation" -> the cells of that front
 declare -A litBy	# cell -> the last ripple to excite it, only with --mix
 declare -A mixedColorOf	# "ripple:cell" -> its color, for cells that were mixed
 declare -A frontDrawing	# "ripple:generation" -> escape codes that draw that front
+declare -A mixedColors	# "color:color" -> mixColors of the two, cached
 
 # Called whenever the terminal is resized
 resetSimulation() {
@@ -326,15 +327,28 @@ recordFront() {
 	frontDrawing[$id:$generation]="$drawing"
 }
 
-# Excite every resting neighbour of a ripple's last front that the wave has
-# had time to reach
+# Is any neighbour of cell $1 in growRipple's onFront?
+neighbourOnFront() {
+	local neighbour
+	if [[ ! -v neighboursOf[$1] ]]; then computeNeighbours "$1"; fi
+
+	for neighbour in ${neighboursOf[$1]}; do
+		if [[ -n "${onFront[$neighbour]}" ]]; then return 0; fi
+	done
+	return 1
+}
+
+# Excite the resting cells in the wave's reach that neighbour the last front.
+# Rather than ask every neighbour of the front, walk the thin ring in reach
 growRipple() {
 	local id="$1"
 	local layer="${rippleLayer[id]}"
 	local originColumn="${rippleOriginColumn[id]}" originRow="${rippleOriginRow[id]}"
-	local previousFront="${frontCells[$id:$((generation - 1))]}"
-	local newFront='' cell neighbour columnDistance rowDistance distanceSquared
-	local mixedFront='' otherRipple otherColor
+	local newFront='' mixedFront='' cell otherRipple otherColor
+	local column columnOffset columnStep towardOrigin oneColumn twoColumns noRow
+	local -A onFront	# read by neighbourOnFront too
+
+	for cell in ${frontCells[$id:$((generation - 1))]}; do onFront[$cell]=1; done
 
 	# The wave moves one row per generation. Distances are measured in columns,
 	# where a row counts as two, and squared so that bash needs no square root
@@ -343,41 +357,76 @@ growRipple() {
 
 	# Cells well inside the ring were already passed. Without this, a front
 	# broken by another ripple curls into its own recovered interior: a spiral
-	local innerSquared=-1
-	if ((radius > 4)); then innerSquared=$(((radius - 4) * (radius - 4))); fi
+	local inner=-1 innerSquared=-1
+	if ((radius > 4)); then inner=$((radius - 4)) innerSquared=$(((radius - 4) * (radius - 4))); fi
 
-	for cell in $previousFront; do
-		if [[ ! -v neighboursOf[$cell] ]]; then
-			computeNeighbours "$cell"
-		fi
+	# Per row, reachable column offsets are past inner and up to outer, either side
+	local outer=$radius rowOffset rowDistanceSquared row rowStart rowStep first last
+	for ((rowOffset = 0; 2 * rowOffset <= radius; rowOffset++)); do
+		rowDistanceSquared=$((4 * rowOffset * rowOffset))
+		while ((outer * outer + rowDistanceSquared > radiusSquared)); do ((outer--)); done
+		while ((inner >= 0 && inner * inner + rowDistanceSquared > innerSquared)); do ((inner--)); done
 
-		for neighbour in ${neighboursOf[$cell]}; do
-			if [[ -n "${busyCells[$layer:$neighbour]}" ]]; then continue; fi
+		# -1 is off screen, so the origin's row is visited once
+		for row in $((originRow - rowOffset)) $((rowOffset ? originRow + rowOffset : -1)); do
+			if ((row < 0 || row >= rows)); then continue; fi
 
-			# One expression, because this is the hottest line in the program
-			if ((
-				columnDistance = neighbour % columns - originColumn,
-				rowDistance = 2 * (neighbour / columns - originRow),
-				distanceSquared = columnDistance * columnDistance + rowDistance * rowDistance,
-				distanceSquared > radiusSquared || distanceSquared <= innerSquared
-			)); then
-				continue
-			fi
+			# The step toward the origin, as near its direction as a neighbour gets,
+			# is a row unless the cell is nearly level with the origin, plus 0, 1 or
+			# 2 columns depending on how far out the cell is: these columns
+			((
+				rowStart = row * columns,
+				rowStep = row > originRow ? columns : row < originRow ? -columns : 0,
+				oneColumn = (rowOffset + 1) / 2,
+				twoColumns = (3 * rowOffset + 1) / 2,
+				noRow = 4 * rowOffset
+			))
 
-			busyCells[$layer:$neighbour]=1
+			# Left of the passed cells, then right. With none passed, the left
+			# half takes the origin's column
+			for columnStep in -1 1; do
+				((
+					first = columnStep < 0 ? originColumn - outer : originColumn + (inner < 0 ? 1 : inner + 1),
+					first < 0 && (first = 0),
+					last = columnStep < 0 ? originColumn - inner - 1 : originColumn + outer,
+					last >= columns && (last = columns - 1)
+				))
 
-			# Without --mix nothing is ever lit, so every cell ends here
-			otherRipple="${litBy[$neighbour]}"
-			if [[ -z "$otherRipple" ]]; then
-				newFront+=" $neighbour"
-				continue
-			fi
+				for ((column = first; column <= last; column++)); do
+					cell=$((rowStart + column))
+					if [[ -n "${busyCells[$layer:$cell]}" ]]; then continue; fi
 
-			# Another ripple is lighting this cell too, so it takes both colors
-			otherColor="${mixedColorOf[$otherRipple:$neighbour]:-${rippleColor[otherRipple]}}"
-			mixColors "${rippleColor[id]}" "$otherColor"
-			mixedColorOf[$id:$neighbour]=$mixedColor
-			mixedFront+=" $neighbour"
+					# That neighbour is usually on the front, so try it before the others
+					((
+						columnOffset = (column - originColumn) * columnStep,
+						towardOrigin = cell - (columnOffset < noRow ? rowStep : 0) - columnStep * (
+							columnOffset >= noRow ? (columnOffset < 2 ? columnOffset : 2) :
+							columnOffset >= twoColumns ? 2 : columnOffset >= oneColumn)
+					))
+					if [[ -z "${onFront[$towardOrigin]}" ]] && ! neighbourOnFront "$cell"; then
+						continue
+					fi
+
+					busyCells[$layer:$cell]=1
+
+					# Without --mix nothing is ever lit, so every cell ends here
+					otherRipple="${litBy[$cell]}"
+					if [[ -z "$otherRipple" ]]; then
+						newFront+=" $cell"
+						continue
+					fi
+
+					# Another ripple is lighting this cell too, so it takes both colors
+					otherColor="${mixedColorOf[$otherRipple:$cell]:-${rippleColor[otherRipple]}}"
+					mixedColor="${mixedColors[${rippleColor[id]}:$otherColor]}"
+					if [[ -z "$mixedColor" ]]; then
+						mixColors "${rippleColor[id]}" "$otherColor"
+						mixedColors[${rippleColor[id]}:$otherColor]=$mixedColor
+					fi
+					mixedColorOf[$id:$cell]=$mixedColor
+					mixedFront+=" $cell"
+				done
+			done
 		done
 	done
 
@@ -510,7 +559,8 @@ spawnDueRipples() {
 
 	updateClock
 	while ((now >= nextSpawnAt)); do
-		spawnRipple
+		# Skip this ripple rather than slow everything down
+		if ((!tooBusyToSpawn)); then spawnRipple; fi
 
 		# A random gap of 50-150% of the interval, which averages out to it
 		randomBelow $((intervalUsec + 1))
@@ -600,11 +650,16 @@ waitUntil() {
 }
 
 waitForNextGeneration() {
+	updateClock
+
+	# Bash can't keep up with many ripples on a big screen. Stop spawning once a
+	# generation takes over half its time: the ripples out there still grow
+	tooBusyToSpawn=$((now - nextGenerationAt > generationUsec / 2))
+
 	((nextGenerationAt += generationUsec))
 
 	# if we lagged behind, wait
 	# for the next generation
-	updateClock
 	if ((nextGenerationAt < now)); then
 		nextGenerationAt=$now
 	fi
@@ -633,6 +688,7 @@ main() {
 	# start with a ripple rather than an empty screen
 	nextGenerationAt=$now
 	nextSpawnAt=$now
+	tooBusyToSpawn=0
 
 	while true; do
 		if ((terminalResized)); then
