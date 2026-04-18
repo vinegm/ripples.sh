@@ -22,6 +22,9 @@ Options:
 - `-c, --cancel` : ripples cancel each other out where they meet (default: they pass through each other)
 - `-m, --mix` : where ripples overlap, those cells take on both colors added together, like light, until they fade. Can't be used with `--cancel`
 - `-C, --color COLOR` : draw every ripple in one color, a 256-color number (0-255) or one of `red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `purple`, `magenta`, `pink`, `white`
+- `-f, --fps FPS` : generations per second, 1-60, which sets how fast the ripples spread (default: about 17)
+- `-t, --trail LENGTH` : generations a cell stays lit behind a front, 2-16 (default: 4)
+- `-n, --max-ripples N` : most ripples on screen at once, 1-256 (default: 32)
 - `-h, --help` : show the help
 
 ## How it works

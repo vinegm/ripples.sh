@@ -32,8 +32,9 @@ ripplesCancel=0 # if ripples should cancel each other
 mixRipples=0	# if cells where ripples touch take on both their colors added
 singleColor=''	# empty for a random color per ripple
 
-generationUsec=60000 # microseconds per generation (60 fps)
-trailLength=4	# generations it takes for a cell to age
+framesPerSecond=''	# empty keeps generationUsec
+generationUsec=60000
+trailLength=4	# generations a cell stays lit before it rests
 maxRipples=32
 
 # ------ terminal escape codes ------
@@ -59,7 +60,7 @@ NORMAL_COLOR="${ESC}[0;38;5;"
 DIM_COLOR="${ESC}[0;2;38;5;"
 
 # ------ appearance ------
-# Each index is a cell's age in generations
+# Each index is a step of a cell's fade, spread over its trail
 
 # Fading effect for cell ages
 stylesByCellAge=(
@@ -102,6 +103,12 @@ usage() {
 	                          ones. COLOR is a 256-color number (0-255) or one
 	                          of: red, orange, yellow, green, cyan, blue,
 	                          purple, magenta, pink, white
+	  -f, --fps FPS           generations per second, 1-60: how fast the
+	                          ripples spread (default: about 17)
+	  -t, --trail LENGTH      generations a cell stays lit behind a front,
+	                          2-16 (default: 4)
+	  -n, --max-ripples N     most ripples on screen at once, 1-256
+	                          (default: 32)
 	  -h, --help              show this help
 	HELP
 }
@@ -136,6 +143,30 @@ parseOptions() {
 
 			--color=*) singleColor="${1#*=}" ;;
 
+			-f|--fps)
+				(($# >= 2)) || die "$1 requires a value"
+				framesPerSecond="$2"
+				shift
+				;;
+
+			--fps=*) framesPerSecond="${1#*=}" ;;
+
+			-t|--trail)
+				(($# >= 2)) || die "$1 requires a value"
+				trailLength="$2"
+				shift
+				;;
+
+			--trail=*) trailLength="${1#*=}" ;;
+
+			-n|--max-ripples)
+				(($# >= 2)) || die "$1 requires a value"
+				maxRipples="$2"
+				shift
+				;;
+
+			--max-ripples=*) maxRipples="${1#*=}" ;;
+
 			*) die "unknown option: $1 (see --help)" ;;
 		esac
 		shift
@@ -158,6 +189,30 @@ parseInterval() {
 	if ((intervalUsec == 0)); then
 		die "--interval ($interval) must be greater than 0"
 	fi
+}
+
+# Set wholeNumber to option $1's value $2, which must be from $3 to $4
+parseWholeNumber() {
+	if [[ ! "$2" =~ ^[0-9]{1,9}$ ]] || ((10#$2 < $3 || 10#$2 > $4)); then
+		die "$1 ($2) must be a whole number from $3 to $4"
+	fi
+
+	wholeNumber=$((10#$2))
+}
+
+# A trail of one generation lets cells fire again right behind the front,
+# which doubles it
+parseNumbers() {
+	parseWholeNumber --trail "$trailLength" 2 16
+	trailLength=$wholeNumber
+
+	parseWholeNumber --max-ripples "$maxRipples" 1 256
+	maxRipples=$wholeNumber
+
+	if [[ -z "$framesPerSecond" ]]; then return; fi
+
+	parseWholeNumber --fps "$framesPerSecond" 1 60
+	generationUsec=$((1000000 / wholeNumber))
 }
 
 # Turn singleColor into a 256-color number
@@ -764,7 +819,7 @@ spawnDueRipples() {
 # Add every live cell to the frame, oldest first so
 # that the freshest wins wherever ripples overlap
 paintFrame() {
-	local cellAge id drawing lifeStage glyph style
+	local cellAge id drawing lifeStage fadeStep glyph style
 
 	for ((cellAge = trailLength - 1; cellAge >= 0; cellAge--)); do
 		for id in "${activeRipples[@]}"; do
@@ -774,8 +829,9 @@ paintFrame() {
 			lifeStage=$(((generation - rippleBirth[id]) * 3 / (rippleLifespan[id] + 1)))
 			if ((lifeStage > 2)); then lifeStage=2; fi	# it's past its lifespan, fading out
 
-			glyph="${glyphsByLifeStage[lifeStage]:cellAge:1}"
-			style="${stylesByCellAge[cellAge]}"
+			fadeStep=$((cellAge * ${#stylesByCellAge[@]} / trailLength))
+			glyph="${glyphsByLifeStage[lifeStage]:fadeStep:1}"
+			style="${stylesByCellAge[fadeStep]}"
 			drawing="${drawing//$STYLE_SLOT/$style}"
 			frame+="$style${rippleColor[id]}m${drawing//$GLYPH_SLOT/$glyph}"
 		done
@@ -857,6 +913,7 @@ waitForNextGeneration() {
 main() {
 	parseOptions "$@"
 	parseInterval
+	parseNumbers
 	parseColor
 
 	if ((mixRipples && ripplesCancel)); then
