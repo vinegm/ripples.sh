@@ -14,6 +14,8 @@
 #
 # Only excited and recovering cells are stored, so a generation costs time
 # proportional to the length of the fronts rather than the size of the screen.
+# Unless ripples cancel, nothing can block one, so the rule grows each age's
+# front only once, and every ripple of that age reuses its shape.
 
 if ((BASH_VERSINFO[0] < 5)); then
 	printf 'Error: ripples.sh requires Bash 5.0 or higher. You have %s.\n' "$BASH_VERSION" >&2
@@ -253,6 +255,12 @@ declare -A mixedColorOf	# "ripple:cell" -> its color, for cells that were mixed
 declare -A frontDrawing	# "ripple:generation" -> escape codes that draw that front
 declare -A mixedColors	# "color:color" -> mixColors of the two, cached
 
+# The front of an unblocked ripple at each age, from its origin, kept across resizes
+frontShapeRows=(0)	# age -> the row offsets it has cells on
+declare -A frontShapeColumns=([0:0]=' 0')	# "age:row offset" -> its column offsets
+declare -A inFrontShape=([0:0:0]=1)	# "age:row offset:column offset" for each of its cells
+shapedAges=0	# the last age that has its shape
+
 # Called whenever the terminal is resized
 resetSimulation() {
 	columns="$(tput cols)"
@@ -306,28 +314,176 @@ computeNeighbours() {
 }
 
 # Save a ripple's new front. Its drawing is built only once here, because it
-# gets painted again every generation until the cells return to resting.
-# Mixed cells come last, each drawn in its own color from mixedColorOf
+# gets painted again every generation until the cells return to resting
 recordFront() {
-	local id="$1" cells="$2" mixedCells="$3" cell drawing=''
+	local id="$1" cells="$2" cell drawing=''
 
 	for cell in $cells; do
 		drawing+="${ESC}[$((cell / columns + 1));$((cell % columns + 1))H$GLYPH_SLOT"
 	done
 
-	for cell in $mixedCells; do
-		drawing+="${ESC}[$((cell / columns + 1));$((cell % columns + 1))H$STYLE_SLOT${mixedColorOf[$id:$cell]}m$GLYPH_SLOT"
-	done
-
 	if ((mixRipples)); then
-		for cell in $cells $mixedCells; do litBy[$cell]=$id; done
+		for cell in $cells; do litBy[$cell]=$id; done
 	fi
 
-	frontCells[$id:$generation]="$cells$mixedCells"
+	frontCells[$id:$generation]="$cells"
 	frontDrawing[$id:$generation]="$drawing"
 }
 
-# Is any neighbour of cell $1 in growRipple's onFront?
+growRipple() {
+	if ((ripplesCancel)); then
+		growBlockableRipple "$1"
+		return
+	fi
+
+	growFreeRipple "$1"
+}
+
+# Lay the shape of the ripple's age around its origin, cut by the screen's edges
+growFreeRipple() {
+	local id="$1"
+	local originColumn="${rippleOriginColumn[id]}" originRow="${rippleOriginRow[id]}"
+	local age=$((generation - rippleBirth[id])) color="${rippleColor[id]}"
+	local cells='' drawing='' mixedDrawing='' cell otherRipple otherColor
+	local rowOffset row rowStart rowPosition columnOffset column
+
+	if ((age > shapedAges)); then computeFrontShapes "$age"; fi
+
+	for rowOffset in ${frontShapeRows[age]}; do
+		row=$((originRow + rowOffset))
+		if ((row < 0 || row >= rows)); then continue; fi
+
+		rowStart=$((row * columns))
+		rowPosition="${ESC}[$((row + 1));"
+
+		for columnOffset in ${frontShapeColumns[$age:$rowOffset]}; do
+			column=$((originColumn + columnOffset))
+			if ((column < 0 || column >= columns)); then continue; fi
+
+			cell=$((rowStart + column))
+			cells+=" $cell"
+
+			# Without --mix nothing is ever lit, so every cell ends here
+			otherRipple="${litBy[$cell]}"
+			if [[ -z "$otherRipple" ]]; then
+				drawing+="$rowPosition$((column + 1))H$GLYPH_SLOT"
+				continue
+			fi
+
+			# Another ripple is lighting this cell too, so it takes both colors
+			otherColor="${mixedColorOf[$otherRipple:$cell]:-${rippleColor[otherRipple]}}"
+			mixedColor="${mixedColors[$color:$otherColor]}"
+			if [[ -z "$mixedColor" ]]; then
+				mixColors "$color" "$otherColor"
+				mixedColors[$color:$otherColor]=$mixedColor
+			fi
+
+			mixedColorOf[$id:$cell]=$mixedColor
+			mixedDrawing+="$rowPosition$((column + 1))H$STYLE_SLOT${mixedColor}m$GLYPH_SLOT"
+		done
+	done
+
+	if [[ -z "$cells" ]]; then return; fi
+
+	if ((mixRipples)); then
+		for cell in $cells; do litBy[$cell]=$id; done
+	fi
+
+	# Mixed cells come last, as each one changes the style for those after it
+	frontCells[$id:$generation]="$cells"
+	frontDrawing[$id:$generation]="$drawing$mixedDrawing"
+}
+
+# Grow the front shapes of ages after shapedAges up to $1 by the automaton's
+# rule, on a screen without edges where the ripple is alone. This walks the
+# ring of cells in reach like growBlockableRipple, in offsets from the origin
+computeFrontShapes() {
+	local lastAge="$1" age radius radiusSquared inner innerSquared outer
+	local rowOffset rowDistanceSquared shapeRow passed
+	local -A columnsOfRow	# filled in by addToFrontShape
+
+	for ((age = shapedAges + 1; age <= lastAge; age++)); do
+		columnsOfRow=()
+
+		((radius = 2 * age, radiusSquared = radius * radius, outer = radius))
+		inner=-1 innerSquared=-1
+		if ((radius > 4)); then inner=$((radius - 4)) innerSquared=$(((radius - 4) * (radius - 4))); fi
+
+		for ((rowOffset = 0; 2 * rowOffset <= radius; rowOffset++)); do
+			rowDistanceSquared=$((4 * rowOffset * rowOffset))
+			while ((outer * outer + rowDistanceSquared > radiusSquared)); do ((outer--)); done
+			while ((inner >= 0 && inner * inner + rowDistanceSquared > innerSquared)); do ((inner--)); done
+
+			# With none passed, the left half takes the origin's column
+			passed=$((inner + 1))
+			if ((inner < 0)); then passed=1; fi
+
+			for shapeRow in $((-rowOffset)) $rowOffset; do
+				addToFrontShape "$age" "$shapeRow" $((-outer)) $((-inner - 1))
+				addToFrontShape "$age" "$shapeRow" "$passed" "$outer"
+				if ((rowOffset == 0)); then break; fi
+			done
+		done
+
+		frontShapeRows[age]="${!columnsOfRow[*]}"
+		for rowOffset in "${!columnsOfRow[@]}"; do
+			frontShapeColumns[$age:$rowOffset]="${columnsOfRow[$rowOffset]}"
+		done
+
+		shapedAges=$age
+	done
+}
+
+# Add to the shape of age $1 the cells on row offset $2, from column offset $3
+# to $4, that the rule lets fire: those resting next to the shape before it
+addToFrontShape() {
+	local age="$1" rowOffset="$2" lastColumn="$4" columnOffset busyAge
+	local rowStep=$((($2 > 0) - ($2 < 0))) columnStep across towardRow towardColumn
+	local acrossRows oneColumn twoColumns noRow
+
+	# The neighbour toward the origin, as in growBlockableRipple
+	((acrossRows = rowOffset * rowStep, oneColumn = (acrossRows + 1) / 2))
+	((twoColumns = (3 * acrossRows + 1) / 2, noRow = 4 * acrossRows))
+	if ((acrossRows == 0)); then oneColumn=1 twoColumns=2; fi
+
+	for ((columnOffset = $3; columnOffset <= lastColumn; columnOffset++)); do
+		# Cells of the recent fronts are still recovering
+		for ((busyAge = age - trailLength + 1; busyAge < age; busyAge++)); do
+			if [[ -v inFrontShape[$busyAge:$rowOffset:$columnOffset] ]]; then continue 2; fi
+		done
+
+		((
+			columnStep = (columnOffset > 0) - (columnOffset < 0),
+			across = columnOffset * columnStep,
+			towardRow = rowOffset - (across < noRow) * rowStep,
+			towardColumn = columnOffset - columnStep * ((across >= oneColumn) + (across >= twoColumns))
+		))
+		if [[ ! -v inFrontShape[$((age - 1)):$towardRow:$towardColumn] ]] &&
+			! neighbourInFrontShape $((age - 1)) "$rowOffset" "$columnOffset"; then
+			continue
+		fi
+
+		inFrontShape[$age:$rowOffset:$columnOffset]=1
+		columnsOfRow[$rowOffset]+=" $columnOffset"
+	done
+}
+
+# Is any neighbour of the cell at row and column offsets $2 and $3 in the shape
+# of age $1?
+neighbourInFrontShape() {
+	local rowOffset columnOffset
+
+	for rowOffset in $(($2 - 1)) "$2" $(($2 + 1)); do
+		for columnOffset in $(($3 - 2)) $(($3 - 1)) "$3" $(($3 + 1)) $(($3 + 2)); do
+			if ((rowOffset == $2 && columnOffset == $3)); then continue; fi
+			if [[ -v inFrontShape[$1:$rowOffset:$columnOffset] ]]; then return 0; fi
+		done
+	done
+
+	return 1
+}
+
+# Is any neighbour of cell $1 in growBlockableRipple's onFront?
 neighbourOnFront() {
 	local neighbour
 	if [[ ! -v neighboursOf[$1] ]]; then computeNeighbours "$1"; fi
@@ -335,20 +491,56 @@ neighbourOnFront() {
 	for neighbour in ${neighboursOf[$1]}; do
 		if [[ -n "${onFront[$neighbour]}" ]]; then return 0; fi
 	done
+
 	return 1
 }
 
+# Widen span $1 of growBlockableRipple's spans to take in column $2
+widenSpan() {
+	if [[ ! -v spanFirst[$1] ]] || (($2 < spanFirst[$1])); then spanFirst[$1]=$2; fi
+	if [[ ! -v spanLast[$1] ]] || (($2 > spanLast[$1])); then spanLast[$1]=$2; fi
+}
+
+# Set nearFirst and nearLast to the columns that growBlockableRipple's spans
+# cover on side $2 of row $1 and the rows around it. Fails if they cover none
+nearbySpan() {
+	local row="$1" side="$2" span lastSpan
+
+	span=$((2 * (row - 1) + side))
+	if ((row == 0)); then span=$((2 * row + side)); fi
+	lastSpan=$((2 * (row + 1) + side))
+
+	nearFirst=-1 nearLast=-1
+	for ((; span <= lastSpan; span += 2)); do
+		if [[ ! -v spanFirst[span] ]]; then continue; fi
+
+		if ((nearLast < 0 || spanFirst[span] < nearFirst)); then nearFirst=${spanFirst[span]}; fi
+		if ((spanLast[span] > nearLast)); then nearLast=${spanLast[span]}; fi
+	done
+
+	((nearLast >= 0))
+}
+
 # Excite the resting cells in the wave's reach that neighbour the last front.
-# Rather than ask every neighbour of the front, walk the thin ring in reach
-growRipple() {
+# Rather than ask every neighbour of the front, walk the thin ring in reach,
+# skipping where other ripples cut the front away
+growBlockableRipple() {
 	local id="$1"
 	local layer="${rippleLayer[id]}"
 	local originColumn="${rippleOriginColumn[id]}" originRow="${rippleOriginRow[id]}"
-	local newFront='' mixedFront='' cell otherRipple otherColor
-	local column columnOffset columnStep towardOrigin oneColumn twoColumns noRow
+	local newFront='' cell row column
 	local -A onFront	# read by neighbourOnFront too
+	local -a spanFirst spanLast	# read by widenSpan and nearbySpan too
 
-	for cell in ${frontCells[$id:$((generation - 1))]}; do onFront[$cell]=1; done
+	# A span of front columns per row and side, the left side taking the origin's
+	# column. Cells this close to that column neighbour both sides, so widen both
+	for cell in ${frontCells[$id:$((generation - 1))]}; do
+		onFront[$cell]=1
+
+		((row = cell / columns, column = cell % columns))
+		if ((column <= originColumn + 2)); then widenSpan $((2 * row)) "$column"; fi
+		if ((column >= originColumn - 1)); then widenSpan $((2 * row + 1)) "$column"; fi
+	done
 
 	# The wave moves one row per generation. Distances are measured in columns,
 	# where a row counts as two, and squared so that bash needs no square root
@@ -361,36 +553,43 @@ growRipple() {
 	if ((radius > 4)); then inner=$((radius - 4)) innerSquared=$(((radius - 4) * (radius - 4))); fi
 
 	# Per row, reachable column offsets are past inner and up to outer, either side
-	local outer=$radius rowOffset rowDistanceSquared row rowStart rowStep first last
+	local outer=$radius rowOffset rowDistanceSquared otherRow
+	local rowStart rowStep oneColumn twoColumns noRow
+	local side columnStep first last nearFirst nearLast columnOffset towardOrigin
 	for ((rowOffset = 0; 2 * rowOffset <= radius; rowOffset++)); do
 		rowDistanceSquared=$((4 * rowOffset * rowOffset))
 		while ((outer * outer + rowDistanceSquared > radiusSquared)); do ((outer--)); done
 		while ((inner >= 0 && inner * inner + rowDistanceSquared > innerSquared)); do ((inner--)); done
 
+		# The neighbour nearest the origin's direction is a row closer unless the
+		# cell is nearly level with it, and 0, 1 or 2 columns closer the farther out
+		((oneColumn = (rowOffset + 1) / 2, twoColumns = (3 * rowOffset + 1) / 2, noRow = 4 * rowOffset))
+		if ((rowOffset == 0)); then oneColumn=1 twoColumns=2; fi
+
 		# -1 is off screen, so the origin's row is visited once
-		for row in $((originRow - rowOffset)) $((rowOffset ? originRow + rowOffset : -1)); do
+		otherRow=-1
+		if ((rowOffset > 0)); then otherRow=$((originRow + rowOffset)); fi
+
+		for row in $((originRow - rowOffset)) $otherRow; do
 			if ((row < 0 || row >= rows)); then continue; fi
 
-			# The step toward the origin, as near its direction as a neighbour gets,
-			# is a row unless the cell is nearly level with the origin, plus 0, 1 or
-			# 2 columns depending on how far out the cell is: these columns
-			((
-				rowStart = row * columns,
-				rowStep = row > originRow ? columns : row < originRow ? -columns : 0,
-				oneColumn = (rowOffset + 1) / 2,
-				twoColumns = (3 * rowOffset + 1) / 2,
-				noRow = 4 * rowOffset
-			))
+			rowStart=$((row * columns))
+			rowStep=$((columns * ((row > originRow) - (row < originRow))))
 
-			# Left of the passed cells, then right. With none passed, the left
-			# half takes the origin's column
-			for columnStep in -1 1; do
-				((
-					first = columnStep < 0 ? originColumn - outer : originColumn + (inner < 0 ? 1 : inner + 1),
-					first < 0 && (first = 0),
-					last = columnStep < 0 ? originColumn - inner - 1 : originColumn + outer,
-					last >= columns && (last = columns - 1)
-				))
+			for side in 0 1; do
+				# Left of the passed cells, then right. With none passed, the left
+				# half takes the origin's column
+				columnStep=-1 first=$((originColumn - outer)) last=$((originColumn - inner - 1))
+				if ((side == 1)); then
+					columnStep=1 first=$((originColumn + inner + 1)) last=$((originColumn + outer))
+				fi
+				if ((side == 1 && inner < 0)); then first=$((originColumn + 1)); fi
+
+				if ! nearbySpan "$row" "$side"; then continue; fi
+				if ((first < nearFirst - 2)); then first=$((nearFirst - 2)); fi
+				if ((last > nearLast + 2)); then last=$((nearLast + 2)); fi
+				if ((first < 0)); then first=0; fi
+				if ((last >= columns)); then last=$((columns - 1)); fi
 
 				for ((column = first; column <= last; column++)); do
 					cell=$((rowStart + column))
@@ -399,39 +598,23 @@ growRipple() {
 					# That neighbour is usually on the front, so try it before the others
 					((
 						columnOffset = (column - originColumn) * columnStep,
-						towardOrigin = cell - (columnOffset < noRow ? rowStep : 0) - columnStep * (
-							columnOffset >= noRow ? (columnOffset < 2 ? columnOffset : 2) :
-							columnOffset >= twoColumns ? 2 : columnOffset >= oneColumn)
+						towardOrigin = cell - (columnOffset < noRow) * rowStep
+							- columnStep * ((columnOffset >= oneColumn) + (columnOffset >= twoColumns))
 					))
 					if [[ -z "${onFront[$towardOrigin]}" ]] && ! neighbourOnFront "$cell"; then
 						continue
 					fi
 
 					busyCells[$layer:$cell]=1
-
-					# Without --mix nothing is ever lit, so every cell ends here
-					otherRipple="${litBy[$cell]}"
-					if [[ -z "$otherRipple" ]]; then
-						newFront+=" $cell"
-						continue
-					fi
-
-					# Another ripple is lighting this cell too, so it takes both colors
-					otherColor="${mixedColorOf[$otherRipple:$cell]:-${rippleColor[otherRipple]}}"
-					mixedColor="${mixedColors[${rippleColor[id]}:$otherColor]}"
-					if [[ -z "$mixedColor" ]]; then
-						mixColors "${rippleColor[id]}" "$otherColor"
-						mixedColors[${rippleColor[id]}:$otherColor]=$mixedColor
-					fi
-					mixedColorOf[$id:$cell]=$mixedColor
-					mixedFront+=" $cell"
+					newFront+=" $cell"
 				done
 			done
 		done
 	done
 
-	if [[ -n "$newFront$mixedFront" ]]; then
-		recordFront "$id" "$newFront" "$mixedFront"
+	# --mix can't go with --cancel, so nothing here is mixed
+	if [[ -n "$newFront" ]]; then
+		recordFront "$id" "$newFront"
 	fi
 }
 
@@ -443,10 +626,13 @@ recoverOldestFronts() {
 		key="$id:$((generation - trailLength))"
 		if [[ -z "${frontCells[$key]}" ]]; then continue; fi
 
+		# Only blockable ripples mark their cells busy
 		layer="${rippleLayer[id]}"
-		for cell in ${frontCells[$key]}; do
-			unset "busyCells[$layer:$cell]"
-		done
+		if ((ripplesCancel)); then
+			for cell in ${frontCells[$key]}; do
+				unset "busyCells[$layer:$cell]"
+			done
+		fi
 
 		forgetMixing "$id" "$key"
 
@@ -532,7 +718,7 @@ spawnRipple() {
 
 	((nextRippleId++))
 	activeRipples+=("$id")
-	busyCells[$layer:$origin]=1
+	if ((ripplesCancel)); then busyCells[$layer:$origin]=1; fi
 
 	rippleLayer[id]=$layer
 	rippleBirth[id]=$generation
