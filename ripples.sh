@@ -274,7 +274,6 @@ restoreTerminal() {
 
 # ------ automaton state ------
 declare -A busyCells	# "layer:cell" for every excited or recovering cell
-declare -A neighboursOf	# cell -> its neighbours, filled in as cells are needed
 declare -A frontCells	# "ripple:generation" -> the cells of that front
 declare -A litBy	# cell -> the last ripple to excite it, only with --mix
 declare -A mixedColorOf	# "ripple:cell" -> its color, for cells that were mixed
@@ -284,7 +283,6 @@ declare -A mixedColors	# "color:color" -> mixColors of the two, cached
 # The front of an unblocked ripple at each age, from its origin, kept across resizes
 frontShapeRows=(0)	# age -> the row offsets it has cells on
 declare -A frontShapeColumns=([0:0]=' 0')	# "age:row offset" -> its column offsets
-declare -A inFrontShape=([0:0:0]=1)	# "age:row offset:column offset" for each of its cells
 shapedAges=0	# the last age that has its shape
 
 # Called whenever the terminal is resized
@@ -293,7 +291,6 @@ resetSimulation() {
 	rows="$(tput lines)"
 
 	busyCells=()
-	neighboursOf=()
 	frontCells=()
 	frontDrawing=()
 	litBy=()
@@ -315,30 +312,6 @@ resetSimulation() {
 }
 
 # ------ automaton rules ------
-# Fill in neighboursOf for one cell. Columns reach twice as far as rows because
-# terminal cells are about twice as tall as they are wide
-computeNeighbours() {
-	local cell="$1" list=''
-	local column=$((cell % columns)) row=$((cell / columns))
-	local rowOffset columnOffset neighbourRow neighbourColumn
-
-	for rowOffset in -1 0 1; do
-		for columnOffset in -2 -1 0 1 2; do
-			if ((rowOffset == 0 && columnOffset == 0)); then continue; fi
-
-			neighbourRow=$((row + rowOffset))
-			neighbourColumn=$((column + columnOffset))
-
-			if ((neighbourRow < 0 || neighbourRow >= rows)); then continue; fi
-			if ((neighbourColumn < 0 || neighbourColumn >= columns)); then continue; fi
-
-			list+=" $((neighbourRow * columns + neighbourColumn))"
-		done
-	done
-
-	neighboursOf[$cell]="$list"
-}
-
 # Save a ripple's new front and its drawing, built here unless passed as $3.
 # It's built once because it's painted again every generation until it rests
 recordFront() {
@@ -415,35 +388,40 @@ growFreeRipple() {
 	if [[ -n "$cells" ]]; then recordFront "$id" "$cells" "$drawing$mixedDrawing"; fi
 }
 
-# Grow the front shapes of ages after shapedAges up to $1 by the automaton's
-# rule, on a screen without edges where the ripple is alone. This walks the
-# ring of cells in reach like growBlockableRipple, in offsets from the origin
+# Grow the front shapes up to age $1 with growBlockableRipple, on a screen just
+# big enough for a lone ripple: these locals shadow the real state
 computeFrontShapes() {
-	local lastAge="$1" age radius radiusSquared inner innerSquared outer
-	local rowOffset rowDistanceSquared shapeRow passed
-	local -A columnsOfRow	# filled in by addToFrontShape
+	local lastAge="$1" age firstAge shapeAge originCell cells cell rowOffset columnOffset
+	local columns rows generation mixRipples=0
+	local -a rippleLayer=(0) rippleBirth=(0) rippleOriginColumn rippleOriginRow
+	local -A busyCells frontCells frontDrawing columnsOfRow
 
 	for ((age = shapedAges + 1; age <= lastAge; age++)); do
-		columnsOfRow=()
+		((columns = 4 * age + 1, rows = 2 * age + 1, generation = age))
+		((rippleOriginColumn[0] = 2 * age, rippleOriginRow[0] = age))
+		originCell=$((age * columns + 2 * age))
+		busyCells=() frontCells=() columnsOfRow=()
 
-		((radius = 2 * age, radiusSquared = radius * radius, outer = radius))
-		inner=-1 innerSquared=-1
-		if ((radius > 4)); then inner=$((radius - 4)) innerSquared=$(((radius - 4) * (radius - 4))); fi
-
-		for ((rowOffset = 0; 2 * rowOffset <= radius; rowOffset++)); do
-			rowDistanceSquared=$((4 * rowOffset * rowOffset))
-			while ((outer * outer + rowDistanceSquared > radiusSquared)); do ((outer--)); done
-			while ((inner >= 0 && inner * inner + rowDistanceSquared > innerSquared)); do ((inner--)); done
-
-			# With none passed, the left half takes the origin's column
-			passed=$((inner + 1))
-			if ((inner < 0)); then passed=1; fi
-
-			for shapeRow in $((-rowOffset)) $rowOffset; do
-				addToFrontShape "$age" "$shapeRow" $((-outer)) $((-inner - 1))
-				addToFrontShape "$age" "$shapeRow" "$passed" "$outer"
-				if ((rowOffset == 0)); then break; fi
+		# The recent fronts are still recovering, and the last one is the front
+		firstAge=$((age - trailLength + 1))
+		if ((firstAge < 0)); then firstAge=0; fi
+		for ((shapeAge = firstAge; shapeAge < age; shapeAge++)); do
+			cells=''
+			for rowOffset in ${frontShapeRows[shapeAge]}; do
+				for columnOffset in ${frontShapeColumns[$shapeAge:$rowOffset]}; do
+					cell=$((originCell + rowOffset * columns + columnOffset))
+					busyCells[0:$cell]=1
+					cells+=" $cell"
+				done
 			done
+		done
+		frontCells[0:$((age - 1))]="$cells"
+
+		growBlockableRipple 0
+
+		for cell in ${frontCells[0:$age]}; do
+			((rowOffset = cell / columns - age, columnOffset = cell % columns - 2 * age))
+			columnsOfRow[$rowOffset]+=" $columnOffset"
 		done
 
 		frontShapeRows[age]="${!columnsOfRow[*]}"
@@ -455,62 +433,18 @@ computeFrontShapes() {
 	done
 }
 
-# Add to the shape of age $1 the cells on row offset $2, from column offset $3
-# to $4, that the rule lets fire: those resting next to the shape before it
-addToFrontShape() {
-	local age="$1" rowOffset="$2" lastColumn="$4" columnOffset busyAge
-	local rowStep=$((($2 > 0) - ($2 < 0))) columnStep across towardRow towardColumn
-	local acrossRows oneColumn twoColumns noRow
-
-	# The neighbour toward the origin, as in growBlockableRipple
-	((acrossRows = rowOffset * rowStep, oneColumn = (acrossRows + 1) / 2))
-	((twoColumns = (3 * acrossRows + 1) / 2, noRow = 4 * acrossRows))
-	if ((acrossRows == 0)); then oneColumn=1 twoColumns=2; fi
-
-	for ((columnOffset = $3; columnOffset <= lastColumn; columnOffset++)); do
-		# Cells of the recent fronts are still recovering
-		for ((busyAge = age - trailLength + 1; busyAge < age; busyAge++)); do
-			if [[ -v inFrontShape[$busyAge:$rowOffset:$columnOffset] ]]; then continue 2; fi
-		done
-
-		((
-			columnStep = (columnOffset > 0) - (columnOffset < 0),
-			across = columnOffset * columnStep,
-			towardRow = rowOffset - (across < noRow) * rowStep,
-			towardColumn = columnOffset - columnStep * ((across >= oneColumn) + (across >= twoColumns))
-		))
-		if [[ ! -v inFrontShape[$((age - 1)):$towardRow:$towardColumn] ]] &&
-			! neighbourInFrontShape $((age - 1)) "$rowOffset" "$columnOffset"; then
-			continue
-		fi
-
-		inFrontShape[$age:$rowOffset:$columnOffset]=1
-		columnsOfRow[$rowOffset]+=" $columnOffset"
-	done
-}
-
-# Is any neighbour of the cell at row and column offsets $2 and $3 in the shape
-# of age $1?
-neighbourInFrontShape() {
-	local rowOffset columnOffset
-
-	for rowOffset in $(($2 - 1)) "$2" $(($2 + 1)); do
-		for columnOffset in $(($3 - 2)) $(($3 - 1)) "$3" $(($3 + 1)) $(($3 + 2)); do
-			if ((rowOffset == $2 && columnOffset == $3)); then continue; fi
-			if [[ -v inFrontShape[$1:$rowOffset:$columnOffset] ]]; then return 0; fi
-		done
-	done
-
-	return 1
-}
-
-# Is any neighbour of cell $1 in growBlockableRipple's onFront?
+# Is any neighbour of cell $1 in growBlockableRipple's onFront? Columns reach
+# twice as far as rows because terminal cells are about twice as tall. Only
+# columns need bounds: off-screen rows and the cell itself are never on it
 neighbourOnFront() {
-	local neighbour
-	if [[ ! -v neighboursOf[$1] ]]; then computeNeighbours "$1"; fi
+	local column=$(($1 % columns)) columnOffset neighbour
 
-	for neighbour in ${neighboursOf[$1]}; do
-		if [[ -n "${onFront[$neighbour]}" ]]; then return 0; fi
+	for columnOffset in -2 -1 0 1 2; do
+		if ((column + columnOffset < 0 || column + columnOffset >= columns)); then continue; fi
+
+		for neighbour in $(($1 + columnOffset - columns)) $(($1 + columnOffset)) $(($1 + columnOffset + columns)); do
+			if [[ -n "${onFront[$neighbour]}" ]]; then return 0; fi
+		done
 	done
 
 	return 1
