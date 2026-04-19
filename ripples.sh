@@ -119,56 +119,35 @@ die() {
 }
 
 parseOptions() {
+	local option value setting
+
 	while (($#)); do
 		case "$1" in
 			-h|--help) usage; exit 0 ;;
+			-c|--cancel) ripplesCancel=1; shift; continue ;;
+			-m|--mix) mixRipples=1; shift; continue ;;
+		esac
 
-			-c|--cancel) ripplesCancel=1 ;;
+		option="$1" value="$2"
+		if [[ "$1" == --*=* ]]; then
+			option="${1%%=*}" value="${1#*=}"
+		fi
 
-			-m|--mix) mixRipples=1 ;;
-
-			-i|--interval)
-				(($# >= 2)) || die "$1 requires a value"
-				interval="$2"
-				shift
-				;;
-
-			--interval=*) interval="${1#*=}" ;;
-
-			-C|--color)
-				(($# >= 2)) || die "$1 requires a value"
-				singleColor="$2"
-				shift
-				;;
-
-			--color=*) singleColor="${1#*=}" ;;
-
-			-f|--fps)
-				(($# >= 2)) || die "$1 requires a value"
-				framesPerSecond="$2"
-				shift
-				;;
-
-			--fps=*) framesPerSecond="${1#*=}" ;;
-
-			-t|--trail)
-				(($# >= 2)) || die "$1 requires a value"
-				trailLength="$2"
-				shift
-				;;
-
-			--trail=*) trailLength="${1#*=}" ;;
-
-			-n|--max-ripples)
-				(($# >= 2)) || die "$1 requires a value"
-				maxRipples="$2"
-				shift
-				;;
-
-			--max-ripples=*) maxRipples="${1#*=}" ;;
-
+		case "$option" in
+			-i|--interval) setting=interval ;;
+			-C|--color) setting=singleColor ;;
+			-f|--fps) setting=framesPerSecond ;;
+			-t|--trail) setting=trailLength ;;
+			-n|--max-ripples) setting=maxRipples ;;
 			*) die "unknown option: $1 (see --help)" ;;
 		esac
+
+		if [[ "$option" == "$1" ]]; then
+			(($# >= 2)) || die "$1 requires a value"
+			shift
+		fi
+
+		printf -v "$setting" '%s' "$value"
 		shift
 	done
 }
@@ -248,30 +227,22 @@ CHANNEL_MAX=$((CUBE_SIDE - 1))
 RED_STEP=$((CUBE_SIDE * CUBE_SIDE))
 GREEN_STEP=$CUBE_SIDE
 
-# Is this red, green, blue mix (each 0-5) bright and far from gray?
-isVivid() {
-	local brightest=$1 dimmest=$1 channel
-	for channel in "$@"; do
-		if ((channel > brightest)); then brightest=$channel; fi
-		if ((channel < dimmest)); then dimmest=$channel; fi
-	done
-
-	((brightest >= 4 && brightest - dimmest >= 3))
-}
-
-# Every vivid color in the cube
+# Every color in the cube that is bright and far from gray
 buildPalette() {
-	local red green blue
+	local color step channel brightest dimmest
 
 	palette=()
-	for red in 0 1 2 3 4 5; do
-		for green in 0 1 2 3 4 5; do
-			for blue in 0 1 2 3 4 5; do
-				if isVivid "$red" "$green" "$blue"; then
-					palette+=($((CUBE_START + red * RED_STEP + green * GREEN_STEP + blue)))
-				fi
-			done
+	for ((color = 0; color < CUBE_SIZE; color++)); do
+		brightest=0 dimmest=$CHANNEL_MAX
+		for step in $RED_STEP $GREEN_STEP 1; do
+			channel=$((color / step % CUBE_SIDE))
+			if ((channel > brightest)); then brightest=$channel; fi
+			if ((channel < dimmest)); then dimmest=$channel; fi
 		done
+
+		if ((brightest >= 4 && brightest - dimmest >= 3)); then
+			palette+=($((CUBE_START + color)))
+		fi
 	done
 }
 
@@ -368,14 +339,16 @@ computeNeighbours() {
 	neighboursOf[$cell]="$list"
 }
 
-# Save a ripple's new front. Its drawing is built only once here, because it
-# gets painted again every generation until the cells return to resting
+# Save a ripple's new front and its drawing, built here unless passed as $3.
+# It's built once because it's painted again every generation until it rests
 recordFront() {
-	local id="$1" cells="$2" cell drawing=''
+	local id="$1" cells="$2" drawing="$3" cell
 
-	for cell in $cells; do
-		drawing+="${ESC}[$((cell / columns + 1));$((cell % columns + 1))H$GLYPH_SLOT"
-	done
+	if [[ -z "$drawing" ]]; then
+		for cell in $cells; do
+			drawing+="${ESC}[$((cell / columns + 1));$((cell % columns + 1))H$GLYPH_SLOT"
+		done
+	fi
 
 	if ((mixRipples)); then
 		for cell in $cells; do litBy[$cell]=$id; done
@@ -438,15 +411,8 @@ growFreeRipple() {
 		done
 	done
 
-	if [[ -z "$cells" ]]; then return; fi
-
-	if ((mixRipples)); then
-		for cell in $cells; do litBy[$cell]=$id; done
-	fi
-
 	# Mixed cells come last, as each one changes the style for those after it
-	frontCells[$id:$generation]="$cells"
-	frontDrawing[$id:$generation]="$drawing$mixedDrawing"
+	if [[ -n "$cells" ]]; then recordFront "$id" "$cells" "$drawing$mixedDrawing"; fi
 }
 
 # Grow the front shapes of ages after shapedAges up to $1 by the automaton's
@@ -849,15 +815,14 @@ mixColors() {
 		return
 	fi
 
-	local red=$((first / RED_STEP + second / RED_STEP))
-	local green=$((first / GREEN_STEP % CUBE_SIDE + second / GREEN_STEP % CUBE_SIDE))
-	local blue=$((first % CUBE_SIDE + second % CUBE_SIDE))
+	local step channel mixed=0
+	for step in $RED_STEP $GREEN_STEP 1; do
+		channel=$((first / step % CUBE_SIDE + second / step % CUBE_SIDE))
+		if ((channel > CHANNEL_MAX)); then channel=$CHANNEL_MAX; fi
+		mixed=$((mixed * CUBE_SIDE + channel))
+	done
 
-	if ((red > CHANNEL_MAX)); then red=$CHANNEL_MAX; fi
-	if ((green > CHANNEL_MAX)); then green=$CHANNEL_MAX; fi
-	if ((blue > CHANNEL_MAX)); then blue=$CHANNEL_MAX; fi
-
-	mixedColor=$((CUBE_START + red * RED_STEP + green * GREEN_STEP + blue))
+	mixedColor=$((CUBE_START + mixed))
 }
 
 # ------ timing ------
