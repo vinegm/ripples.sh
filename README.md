@@ -8,6 +8,15 @@ Ripples in your terminal (looks like fireworks aswell), grown by a cellular auto
 
 Requires Bash 5.0 or newer and a terminal with 256 colors.
 
+Run it without cloning, with any options after it:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/vinegm/ripples.sh/main/ripples.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/vinegm/ripples.sh/main/ripples.sh) --mix
+```
+
+Or clone it:
+
 ```bash
 git clone https://github.com/vinegm/ripples.sh.git
 cd ripples.sh

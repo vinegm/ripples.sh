@@ -26,10 +26,9 @@ fi
 # the locale's decimal separator
 LC_ALL=C
 
-# ------ settings ------
 interval=1	# seconds between ripples
-ripplesCancel=0 # if ripples should cancel each other
-mixRipples=0	# if cells where ripples touch take on both their colors added
+ripplesCancel=0
+mixRipples=0
 singleColor=''	# empty for a random color per ripple
 
 framesPerSecond=''	# empty keeps generationUsec
@@ -37,7 +36,6 @@ generationUsec=60000
 trailLength=4	# generations a cell stays lit before it rests
 maxRipples=32
 
-# ------ terminal escape codes ------
 ESC=$'\e'
 ALT_SCREEN_ON="${ESC}[?1049h"
 ALT_SCREEN_OFF="${ESC}[?1049l"
@@ -48,21 +46,18 @@ LINE_WRAP_ON="${ESC}[?7h"
 CLEAR_SCREEN="${ESC}[2J"
 STYLE_RESET="${ESC}[0m"
 
-# terminals that support these
+# Terminals that support these
 # draw a whole frame at once
 SYNC_UPDATE_START="${ESC}[?2026h"
 SYNC_UPDATE_END="${ESC}[?2026l"
 
-# Pre-made styles for cell ages,
-# missing the color number
+# Styles that still need a color number appended
 BOLD_COLOR="${ESC}[0;1;38;5;"
 NORMAL_COLOR="${ESC}[0;38;5;"
 DIM_COLOR="${ESC}[0;2;38;5;"
 
-# ------ appearance ------
-# Each index is a step of a cell's fade, spread over its trail
-
-# Fading effect for cell ages
+# Each index is a step of a cell's
+# fade, spread over its trail
 stylesByCellAge=(
 	"$BOLD_COLOR"
 	"$NORMAL_COLOR"
@@ -70,20 +65,17 @@ stylesByCellAge=(
 	"$DIM_COLOR"
 )
 
-# Glyphs representation of a cell
 glyphsByLifeStage=(
 	'@Oo.'	# young
 	'Oo..'	# middle-aged
 	'o...'	# old
 )
 
-# Placeholders in a saved drawing, which gets
-# repainted as it ages: the glyph, and the
-# style of a mixed cell that has its own color
+# Placeholders in a saved drawing, filled in as it ages: the
+# glyph, and the style of a mixed cell that has its own color
 GLYPH_SLOT='_'
 STYLE_SLOT='~'
 
-# ------ command line ------
 usage() {
 	cat <<-'HELP'
 	Usage: ripples.sh [OPTIONS]
@@ -152,7 +144,8 @@ parseOptions() {
 	done
 }
 
-# so turn "1.5" into intervalUsec=1.500.000
+# Bash has no floating point, so read
+# the seconds as whole microseconds
 parseInterval() {
 	if [[ ! "$interval" =~ ^([0-9]{0,9})(\.([0-9]*))?$ ]]; then
 		die "--interval ($interval) must be a positive number of seconds"
@@ -170,7 +163,8 @@ parseInterval() {
 	fi
 }
 
-# Set wholeNumber to option $1's value $2, which must be from $3 to $4
+# Set wholeNumber to option $1's value $2,
+# which must be from $3 to $4
 parseWholeNumber() {
 	if [[ ! "$2" =~ ^[0-9]{1,9}$ ]] || ((10#$2 < $3 || 10#$2 > $4)); then
 		die "$1 ($2) must be a whole number from $3 to $4"
@@ -179,8 +173,8 @@ parseWholeNumber() {
 	wholeNumber=$((10#$2))
 }
 
-# A trail of one generation lets cells fire again right behind the front,
-# which doubles it
+# A trail of one generation lets cells fire again
+# right behind the front, which doubles it
 parseNumbers() {
 	parseWholeNumber --trail "$trailLength" 2 16
 	trailLength=$wholeNumber
@@ -197,7 +191,7 @@ parseNumbers() {
 # Turn singleColor into a 256-color number
 parseColor() {
 	case "$singleColor" in
-		'') ;; # no color specified, use random ones
+		'') ;;
 		red) singleColor=196 ;;
 		orange) singleColor=208 ;;
 		yellow) singleColor=226 ;;
@@ -217,7 +211,6 @@ parseColor() {
 	esac
 }
 
-# ------ random colors ------
 # Colors 16-231 of the 256-color palette are a 6x6x6 cube of red, green and
 # blue, each channel 0-5: color = 16 + 36 * red + 6 * green + blue
 CUBE_START=16
@@ -227,7 +220,8 @@ CHANNEL_MAX=$((CUBE_SIDE - 1))
 RED_STEP=$((CUBE_SIDE * CUBE_SIDE))
 GREEN_STEP=$CUBE_SIDE
 
-# Every color in the cube that is bright and far from gray
+# Every color in the cube that
+# is bright and far from gray
 buildPalette() {
 	local color step channel brightest dimmest
 
@@ -246,7 +240,6 @@ buildPalette() {
 	done
 }
 
-# ------ terminal setup ------
 setUpTerminal() {
 	stdinIsTerminal=0
 	if [[ -t 0 ]]; then
@@ -259,7 +252,7 @@ setUpTerminal() {
 	trap restoreTerminal EXIT
 	trap 'exit 0' INT TERM HUP
 
-	terminalResized=1	# Force resetSimulation() on the first generation 
+	terminalResized=1	# first generation sets up the screen
 	trap 'terminalResized=1' WINCH
 
 	printf '%s' "$ALT_SCREEN_ON$CURSOR_HIDE$LINE_WRAP_OFF"
@@ -272,7 +265,6 @@ restoreTerminal() {
 	fi
 }
 
-# ------ automaton state ------
 declare -A busyCells	# "layer:cell" for every excited or recovering cell
 declare -A frontCells	# "ripple:generation" -> the cells of that front
 declare -A litBy	# cell -> the last ripple to excite it, only with --mix
@@ -311,7 +303,6 @@ resetSimulation() {
 	printf '%s' "$STYLE_RESET$CLEAR_SCREEN"
 }
 
-# ------ automaton rules ------
 # Save a ripple's new front and its drawing, built here unless passed as $3.
 # It's built once because it's painted again every generation until it rests
 recordFront() {
@@ -639,7 +630,6 @@ advanceGeneration() {
 	activeRipples=("${stillActive[@]}")
 }
 
-# ------ spawning ------
 # Set randomNumber to a random number from 0 to $1 - 1. RANDOM only goes up to
 # 32767, which is too small for microseconds or a big terminal's cell numbers
 randomBelow() {
@@ -715,9 +705,8 @@ spawnDueRipples() {
 	done
 }
 
-# ------ drawing ------
-# Add every live cell to the frame, oldest first so
-# that the freshest wins wherever ripples overlap
+# Add every live cell to the frame, oldest first so that the freshest wins
+# wherever ripples overlap
 paintFrame() {
 	local cellAge id drawing lifeStage fadeStep glyph style
 
@@ -759,14 +748,13 @@ mixColors() {
 	mixedColor=$((CUBE_START + mixed))
 }
 
-# ------ timing ------
 # Set now to the current time in microseconds
 updateClock() {
 	now="${EPOCHREALTIME/./}"
 }
 
-# Wait until a time in microseconds, while
-# handling keypresses keypresses
+# Wait until a time in microseconds,
+# quits if q is pressed
 waitUntil() {
 	local deadline="$1" remaining seconds key
 
@@ -777,7 +765,6 @@ waitUntil() {
 		printf -v seconds '%d.%06d' $((remaining / 1000000)) $((remaining % 1000000))
 
 		if ((stdinIsTerminal)); then
-			# Quit if q is pressed
 			if read -rsn1 -t "$seconds" key && [[ "$key" == [qQ] ]]; then
 				exit 0
 			fi
@@ -799,8 +786,7 @@ waitForNextGeneration() {
 
 	((nextGenerationAt += generationUsec))
 
-	# if we lagged behind, wait
-	# for the next generation
+	# After lagging behind, don't rush generations to catch up
 	if ((nextGenerationAt < now)); then
 		nextGenerationAt=$now
 	fi
@@ -808,7 +794,6 @@ waitForNextGeneration() {
 	waitUntil "$nextGenerationAt"
 }
 
-# ------ main ------
 main() {
 	parseOptions "$@"
 	parseInterval
